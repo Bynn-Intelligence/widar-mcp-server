@@ -1,0 +1,125 @@
+# Releases the version a v* tag names, once its tests and checks pass.
+name: Publish to PyPI
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.version.outputs.published }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          python-version: '3.12'
+      - id: version
+        name: The tag, the version and main
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$GITHUB_REF_NAME is not vX.Y.Z"; exit 1; }
+          grep -qxF "version = \"$VERSION\"" pyproject.toml || { echo "::error::pyproject.toml does not say $VERSION"; exit 1; }
+          grep -qxF "__version__ = \"$VERSION\"" src/widar_mcp/__init__.py || { echo "::error::src/widar_mcp/__init__.py does not say $VERSION"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/widar-mcp/$VERSION/json")" = 200 ]; then echo "published=true"; else echo "published=false"; fi >> "$GITHUB_OUTPUT"
+      # widar-mcp depends on the widar SDK: nothing is released until a
+      # version of it that the dependency accepts is on PyPI
+      - name: The SDK is on PyPI
+        run: |
+          python3 - <<'EOF'
+          import json, re, sys, tomllib, urllib.request
+          deps = tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]
+          spec = next(d for d in deps if re.match(r"widar\b(?!-)", d))
+          floor = tuple(int(x) for x in re.search(r">=\s*([0-9.]+)", spec).group(1).split("."))
+          try:
+              with urllib.request.urlopen("https://pypi.org/pypi/widar/json", timeout=30) as r:
+                  releases = json.load(r)["releases"]
+          except Exception:
+              releases = {}
+          ok = [v for v, files in releases.items() if files and re.fullmatch(r"[0-9]+(\.[0-9]+)*", v) and tuple(int(x) for x in v.split(".")) >= floor]
+          if not ok:
+              print("::error::no release of widar on PyPI satisfies %s; nothing is released" % spec)
+              sys.exit(1)
+          EOF
+      - run: uv sync
+      - run: uv run pytest -q
+      - name: Nothing new in the tree
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo "::error::files appeared in the tree during the build"
+            exit 1
+          fi
+      - run: uv build --out-dir "$RUNNER_TEMP/dist"
+      - name: The sdist holds the package's files and nothing else
+        run: |
+          python3 - "$RUNNER_TEMP/dist" "widar_mcp" <<'EOF'
+          import glob, subprocess, sys, tarfile
+          dist, package = sys.argv[1], sys.argv[2]
+          [sdist] = glob.glob(dist + "/*.tar.gz")
+          with tarfile.open(sdist) as t:
+              got = sorted(n.split("/", 1)[1] for n in t.getnames() if "/" in n and not t.getmember(n).isdir())
+          tracked = subprocess.run(["git", "ls-files", "src/" + package], capture_output=True, text=True, check=True).stdout.split()
+          want = sorted(["PKG-INFO", "pyproject.toml", ".gitignore", "README.md", "CHANGELOG.md", "LICENSE"] + tracked)
+          if got != want:
+              print("::error::the sdist is not the package's files: more %s, fewer %s" % (sorted(set(got) - set(want)), sorted(set(want) - set(got))))
+              sys.exit(1)
+          EOF
+      - name: The files to publish and the commit messages, checked
+        run: python3 .github/scripts/check_names.py --commits "$RUNNER_TEMP/dist"
+        env:
+          WIDAR_NAME_CHECK_WORDS: ${{ secrets.WIDAR_NAME_CHECK_WORDS }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: needs.build.outputs.published == 'false'
+    runs-on: ubuntu-latest
+    environment: pypi-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: dist
+      # trusted publishing: no token; PEP 740 attestations by default
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+
+  release:
+    needs: [build, publish]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.publish.result != 'failure' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: GitHub release
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$GITHUB_REF_NAME has its GitHub release already"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes "$NOTES"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: "widar-mcp on PyPI: https://pypi.org/project/widar-mcp/ (uvx widar-mcp)"
