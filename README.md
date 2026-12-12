@@ -57,7 +57,7 @@ These need no key and no account.
 Every action and read a key may take is a tool, named as in the API: `systems_create`, `markings_create`, `certificates_create`, `verifications_create`, `evidence_packs_generate` and the rest. Each tool's input is the call's own parameters, and its answer is the API's JSON. A refusal comes back as an error that holds the API's `status`, `code`, `message`, `request_id` and `issues`.
 
 - **Marking.** `markings_create` takes the file as `content_base64` with its `file_name` and `content_type` (on the local server, a `path`) and answers the marked file with its mark, credential and timestamp ids. widar keeps no copy, so the answer holds the file; on the local server `output_path` saves it instead.
-- **Files.** Every tool that sends a file takes `content_base64`, `file_name` and `content_type` (or `path` on the local server). A tool that answers a file saves it to `output_path` on the local server, inside one folder: `WIDAR_MCP_OUTPUT_DIR`, else the folder the server started in. A path outside that folder, or through a symbolic link, is refused, and `call_read_action` never saves a file. On the hosted server a tool says where to fetch the file.
+- **Files.** Every tool that sends a file takes `content_base64`, `file_name` and `content_type` (or `path` on the local server). A tool that answers a file saves it to `output_path` on the local server; on the hosted server it says where to fetch it. On your machine, `path` and `output_path` stay inside the two folders under Run it yourself.
 - **Keys.** No tool carries key material. A watermark key you bring is registered here and sent with the CLI (`widar watermark-keys register --key-file`) or an SDK. `certificates_create` takes a certificate request you made, or asks widar to manage the key; this server never makes or holds a private key.
 - **Sign-in only.** A few calls only a signed-in member may make, such as removing a member or changing the plan. With a key, their tool answers `403`.
 - **Annotations.** Each tool says whether it only reads, whether it deletes, and whether repeating it changes anything, so your client can ask you before one that changes something.
@@ -81,6 +81,8 @@ widar-mcp --toolsets marking,verify    # the tools listed (default core; all for
 ```
 
 `WIDAR_BASE_URL` points it at another API address and `WIDAR_SITE_URL` at another docs site. `GET /health` answers on the HTTP transport.
+
+On your machine the server touches files in two folders only. It reads a `path` (and the file `upload_local_file` sends) from `WIDAR_MCP_INPUT_DIR`, and saves to `output_path` in `WIDAR_MCP_OUTPUT_DIR`. Each is the folder the server started in when not set. A path outside its folder, through a symbolic link, or to a hidden file or folder (a name starting with a dot) is refused. `call_read_action` never saves a file.
 
 Over HTTP the server never uses a key of its own: it drops `WIDAR_API_KEY` at start, so each caller sends theirs. Bound to `127.0.0.1` (the default), it answers only a request whose `Host` is `127.0.0.1` or `localhost` at its port, and refuses any web page's `Origin` but its own with `403`. `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` (comma-separated) widen either list. A tool that needs no key is limited to 5 calls a second for each client address. That address comes from `X-Forwarded-For` only when the connection is from a proxy listed in `MCP_TRUSTED_PROXIES` (comma-separated addresses or networks). Otherwise it is the connection's own address.
 

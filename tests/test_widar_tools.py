@@ -68,6 +68,10 @@ class Fake(BaseHTTPRequestHandler):
             return self.reply(200, b"PK\x03\x04batch", "application/zip", {"content-disposition": 'attachment; filename="batch.zip"'})
         return self.reply(200, json.dumps({"object": "public_verification_result", "signed": True}).encode())
 
+    def do_PUT(self):
+        self.seen()
+        return self.reply(200, b"")
+
     def do_PATCH(self):
         self.seen()
         return self.reply(200, json.dumps({"object": "settings_security"}).encode())
@@ -103,6 +107,7 @@ def fake():
 @pytest.fixture(autouse=True)
 def env(fake, monkeypatch, tmp_path):
     monkeypatch.setenv("WIDAR_API_KEY", KEY)
+    monkeypatch.setenv("WIDAR_MCP_INPUT_DIR", str(tmp_path))
     monkeypatch.setenv("WIDAR_MCP_OUTPUT_DIR", str(tmp_path))
     monkeypatch.delenv("WIDAR_TOKEN", raising=False)
     monkeypatch.delenv("WIDAR_CALLER_SECRET", raising=False)
@@ -338,6 +343,66 @@ async def test_a_symbolic_link_is_refused(monkeypatch, tmp_path):
     assert through.is_error and "symbolic link" in through.content[0].text
     assert onto.is_error and "symbolic link" in onto.content[0].text
     assert not any(elsewhere.iterdir()) and not SEEN
+
+
+async def test_a_file_outside_the_input_folder_is_never_read(monkeypatch, tmp_path):
+    inside = tmp_path / "in"
+    inside.mkdir()
+    (tmp_path / "secret.txt").write_bytes(b"not for upload")
+    monkeypatch.setenv("WIDAR_MCP_INPUT_DIR", str(inside))
+    async with Client(build("stdio")) as c:
+        refused = [
+            await c.call_tool("markings_create", {"system": "sys_1", "path": target}, raise_on_error=False)
+            for target in (str(tmp_path / "secret.txt"), "../secret.txt", str(inside / ".." / "secret.txt"))
+        ]
+        uploaded = await c.call_tool("upload_local_file", {"path": str(tmp_path / "secret.txt")}, raise_on_error=False)
+    for r in refused + [uploaded]:
+        assert r.is_error and "outside the folder" in r.content[0].text
+    assert not SEEN
+
+
+async def test_a_hidden_file_or_folder_is_never_read(monkeypatch, tmp_path):
+    (tmp_path / ".env").write_bytes(b"WIDAR_API_KEY=wd_live_x")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "id_ed25519").write_bytes(b"key")
+    async with Client(build("stdio")) as c:
+        dotfile = await c.call_tool("markings_create", {"system": "sys_1", "path": str(tmp_path / ".env")}, raise_on_error=False)
+        dotdir = await c.call_tool("upload_local_file", {"path": ".ssh/id_ed25519"}, raise_on_error=False)
+        saved = await c.call_tool("marking_batches_download", {"marking_batch_id": "mbt_1", "output_path": ".batch.zip"}, raise_on_error=False)
+    for r in (dotfile, dotdir, saved):
+        assert r.is_error and "hidden file or folder" in r.content[0].text
+    assert not SEEN and not (tmp_path / ".batch.zip").exists()
+
+
+async def test_a_symbolic_link_is_never_read(monkeypatch, tmp_path):
+    inside = tmp_path / "in"
+    elsewhere = tmp_path / "elsewhere"
+    inside.mkdir()
+    elsewhere.mkdir()
+    (elsewhere / "photo.png").write_bytes(PNG)
+    (inside / "photo.png").symlink_to(elsewhere / "photo.png")
+    (inside / "linked").symlink_to(elsewhere, target_is_directory=True)
+    monkeypatch.setenv("WIDAR_MCP_INPUT_DIR", str(inside))
+    async with Client(build("stdio")) as c:
+        onto = await c.call_tool("markings_create", {"system": "sys_1", "path": "photo.png"}, raise_on_error=False)
+        through = await c.call_tool("upload_local_file", {"path": str(inside / "linked" / "photo.png")}, raise_on_error=False)
+    assert onto.is_error and "symbolic link" in onto.content[0].text
+    assert through.is_error and "symbolic link" in through.content[0].text
+    assert not SEEN
+
+
+async def test_a_file_inside_the_input_folder_is_sent_as_it_is(monkeypatch, tmp_path, fake):
+    inside = tmp_path / "in"
+    (inside / "shots").mkdir(parents=True)
+    (inside / "shots" / "photo.png").write_bytes(PNG)
+    monkeypatch.setenv("WIDAR_MCP_INPUT_DIR", str(inside))
+    monkeypatch.setitem(STORAGE, "url", f"{fake}/_storage/upl_1")
+    async with Client(build("stdio")) as c:
+        marked = text(await c.call_tool("markings_create", {"system": "sys_1", "path": "shots/photo.png"}))
+        uploaded = text(await c.call_tool("upload_local_file", {"path": str(inside / "shots" / "photo.png")}))
+    assert SEEN[0]["path"] == "/v1/markings" and SEEN[0]["body"] == PNG and marked["mark_id"] == "mrk_1"
+    assert SEEN[-1]["method"] == "PUT" and SEEN[-1]["path"] == "/_storage/upl_1" and SEEN[-1]["body"] == PNG
+    assert uploaded["upload_id"] == "upl_1"
 
 
 # ---- an entry's other route ---------------------------------------------

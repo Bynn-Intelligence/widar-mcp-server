@@ -15,8 +15,9 @@
                                       through search_actions and call_action
 
 Environment: WIDAR_BASE_URL (the API, default https://api.widar.com),
-WIDAR_SITE_URL (the docs, default https://widar.com), WIDAR_MCP_OUTPUT_DIR
-(stdio: the one folder output_path saves in, default the folder the server
+WIDAR_SITE_URL (the docs, default https://widar.com), WIDAR_MCP_INPUT_DIR
+and WIDAR_MCP_OUTPUT_DIR (stdio: the one folder a path is read from and the
+one folder output_path saves in, each by default the folder the server
 started in), MCP_HOST (127.0.0.1),
 MCP_PORT (8000) and MCP_PATH (/) for HTTP, MCP_ALLOWED_HOSTS and
 MCP_ALLOWED_ORIGINS (guard.py), WIDAR_CALLER_SECRET (keyless.py: the API

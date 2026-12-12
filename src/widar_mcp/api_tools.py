@@ -23,6 +23,7 @@ import json
 import mimetypes
 import os
 import re
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -54,6 +55,12 @@ ONE_TIME = frozenset({"marking_batches.download"})
 
 # The most a file sent through a tool may weigh, base64 or from a path.
 FILE_MOST = 64 * 1024 * 1024
+
+# The folder the server was started in: where it reads and saves files on
+# this machine unless WIDAR_MCP_INPUT_DIR or WIDAR_MCP_OUTPUT_DIR names another.
+START_DIR = os.getcwd()
+INPUT_DIR = "WIDAR_MCP_INPUT_DIR"
+OUTPUT_DIR = "WIDAR_MCP_OUTPUT_DIR"
 
 # Types the tools name when the file's own name says nothing more.
 EXTRA_TYPES = {".c2pa": "application/c2pa", ".md": "text/plain", ".txt": "text/plain"}
@@ -347,13 +354,13 @@ def schema_of(entry: dict, local: bool = False) -> dict:
         props["file_name"] = {"type": "string", "maxLength": 255, "description": "the file's name, which gives its type when content_type is not given"}
         props["content_type"] = {"type": "string", "maxLength": 255, "description": f"its media type: {', '.join(content.get('types') or [])}"}
         if local:
-            props["path"] = {"type": "string", "description": "a file on the machine this server runs on, instead of content_base64"}
+            props["path"] = {"type": "string", "description": "a file in the folder this server reads from (WIDAR_MCP_INPUT_DIR), instead of content_base64"}
     alt = alternate_of(entry)
     if alt and alt.get("param") in props:
         # the other route's parameter is never required by the first
         s["required"] = [r for r in s.get("required", []) if r != alt["param"]]
     if local and answers_file(entry):
-        props["output_path"] = {"type": "string", "description": "where to save the file on this machine; a file already there is never replaced"}
+        props["output_path"] = {"type": "string", "description": "where to save the file, in the folder this server saves in (WIDAR_MCP_OUTPUT_DIR); a file already there is never replaced"}
     if not s.get("required"):
         s.pop("required", None)
     return s
@@ -422,14 +429,8 @@ def file_in(args: dict[str, Any], local: bool) -> Optional[tuple[bytes, str, Opt
     if path is not None:
         if not local:
             raise ToolError("path reads a file on the local server only; send content_base64 instead.")
-        p = Path(str(path)).expanduser()
-        try:
-            if p.stat().st_size > FILE_MOST:
-                raise ToolError(f"{p.name} is larger than {FILE_MOST // (1024 * 1024)} MB.")
-            data = p.read_bytes()
-        except OSError as e:
-            raise ToolError(f"Cannot read {path}: {e.strerror}.") from None
-        name = name or p.name
+        data, file_name = read_local(str(path))
+        name = name or file_name
     elif encoded is not None:
         try:
             data = base64.b64decode(str(encoded), validate=True)
@@ -442,19 +443,21 @@ def file_in(args: dict[str, Any], local: bool) -> Optional[tuple[bytes, str, Opt
     return data, str(kind or type_of(name)), name
 
 
-def output_dir() -> tuple[Path, Path]:
-    """The one folder the local server saves files in: WIDAR_MCP_OUTPUT_DIR,
-    else the folder it was started in. Its path as written, and its real
-    path."""
-    raw = os.path.expanduser(os.environ.get("WIDAR_MCP_OUTPUT_DIR") or os.getcwd())
+def folder_of(env: str) -> tuple[Path, Path]:
+    """One of the two folders the local server touches files in: the one
+    the variable names, else the folder it was started in. Its path as
+    written, and its real path."""
+    raw = os.path.expanduser(os.environ.get(env) or START_DIR)
     return Path(os.path.abspath(raw)), Path(os.path.realpath(raw))
 
 
-def save_target(target: str) -> tuple[Path, str]:
-    """Where output_path writes, checked before anything is fetched: a new
-    file inside the output folder, reached through no symbolic link. Its
-    real path, and the path to answer."""
-    written, real = output_dir()
+def confined(target: str, env: str) -> tuple[Path, str]:
+    """A path on this machine for a read or a save, kept to one folder: a
+    relative path is taken from the folder's real path, and a path outside
+    the folder, through a symbolic link or to a hidden file or folder (a
+    name starting with a dot) is refused. Its real path, and the path to
+    answer."""
+    written, real = folder_of(env)
     p = Path(os.path.expanduser(str(target)))
     if not p.is_absolute():
         p = real / p
@@ -467,20 +470,50 @@ def save_target(target: str) -> tuple[Path, str]:
         if rel.parts:
             break
     else:
-        raise ToolError(f"{target} is outside the folder this server saves in ({real}); WIDAR_MCP_OUTPUT_DIR sets that folder.")
+        raise ToolError(f"{target} is outside the folder this server uses for it ({real}); {env} sets that folder.")
+    if any(part.startswith(".") for part in rel.parts):
+        raise ToolError(f"{target} is a hidden file or folder; a name starting with a dot is never read or written.")
     cur = real
     for part in rel.parts[:-1]:
         cur = cur / part
         if cur.is_symlink():
-            raise ToolError(f"{target} goes through a symbolic link; a file is saved only in the output folder itself.")
+            raise ToolError(f"{target} goes through a symbolic link; use a path in the folder itself.")
         if not cur.is_dir():
-            raise ToolError(f"Cannot write {target}: no such folder.")
+            raise ToolError(f"Cannot use {target}: no such folder.")
     final = cur / rel.parts[-1]
     if final.is_symlink():
-        raise ToolError(f"{target} is a symbolic link; a file is never written through one.")
+        raise ToolError(f"{target} is a symbolic link; a file is never read or written through one.")
+    return final, str(base / rel)
+
+
+def read_local(target: str) -> tuple[bytes, str]:
+    """A file on this machine that a tool sends: inside the input folder
+    only. Its bytes and its name."""
+    final, _ = confined(target, INPUT_DIR)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(final, flags)
+    except OSError as e:
+        raise ToolError(f"Cannot read {target}: {e.strerror}.") from None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ToolError(f"{target} is not a file.")
+            data = f.read(FILE_MOST + 1)
+    except OSError as e:
+        raise ToolError(f"Cannot read {target}: {e.strerror}.") from None
+    if len(data) > FILE_MOST:
+        raise ToolError(f"{final.name} is larger than {FILE_MOST // (1024 * 1024)} MB.")
+    return data, final.name
+
+
+def save_target(target: str) -> tuple[Path, str]:
+    """Where output_path writes, checked before anything is fetched: a new
+    file inside the output folder. Its real path, and the path to answer."""
+    final, shown = confined(target, OUTPUT_DIR)
     if final.exists():
         raise ToolError(f"{target} is already there; choose another output_path.")
-    return final, str(base / rel)
+    return final, shown
 
 
 def save(target: str, data: bytes) -> str:
@@ -1017,16 +1050,12 @@ class UploadLocalFile(Tool):
         key = caller_key()
         if key is None:
             raise ToolError(needs_key({"mcp": {"name": "upload_local_file"}}))
-        p = Path(str(path or "")).expanduser()
-        try:
-            if p.stat().st_size > FILE_MOST:
-                raise ToolError(f"{p.name} is larger than {FILE_MOST // (1024 * 1024)} MB.")
-            data = p.read_bytes()
-        except OSError as e:
-            raise ToolError(f"Cannot read {path}: {e.strerror}.") from None
+        if not path:
+            raise ToolError("path is required: a file in the folder this server reads from.")
+        data, file_name = read_local(str(path))
         item = {
-            "file_name": p.name,
-            "content_type": type_of(p.name),
+            "file_name": file_name,
+            "content_type": type_of(file_name),
             "byte_size": len(data),
             "checksum": base64.b64encode(hashlib.md5(data).digest()).decode(),
             "sha256": base64.b64encode(hashlib.sha256(data).digest()).decode(),
@@ -1065,7 +1094,7 @@ def local_tools() -> list[Tool]:
             name="upload_local_file",
             title="Upload a file from this machine",
             description=(
-                "Send a file that is on the machine this server runs on (the local server only) as an upload, and get its upload_id: "
+                "Send a file from the folder this server reads from (the local server only; WIDAR_MCP_INPUT_DIR) as an upload, and get its upload_id: "
                 "for marking_batches_create (purpose marking_batch), a member listing's logo (logo) or a document staff asked for "
                 "(legal_entity_document). The file is sent exactly as it is. On the hosted server, use uploads_create and PUT the bytes "
                 "to the address it gives."
@@ -1073,7 +1102,7 @@ def local_tools() -> list[Tool]:
             parameters={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "The file's path on this machine."},
+                    "path": {"type": "string", "description": "The file's path, in the folder this server reads from."},
                     "purpose": {"type": "string", "enum": ["marking_batch", "logo", "legal_entity_document"], "default": "marking_batch"},
                 },
                 "required": ["path"],
