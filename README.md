@@ -6,8 +6,8 @@ widar for your AI client. Check a file or a URL for widar marks and C2PA credent
 
 Hosted at `https://widar.com/mcp` over Streamable HTTP.
 
-- **With no key.** Add `https://widar.com/mcp` to your client. The public checks, signing up and the docs work at once.
-- **Sign in as yourself.** In a chat app's connector settings, or any client that signs in by OAuth, add `https://widar.com/mcp/connect`. You sign in to widar in the browser, choose the workspace and say yes; every tool then acts as you, with your role there, members-only actions included. Disconnect it any time in the console, under Account.
+- **With no account.** Add `https://widar.com/mcp/public` to your client. The public checks, signing up and the docs work at once.
+- **Sign in as yourself.** In a chat app's connector settings, or any client that signs in by OAuth, add `https://widar.com/mcp`. You sign in to widar in the browser, choose the workspace and say yes; every tool then acts as you, with your role there, members-only actions included. Disconnect it any time in the console, under Account.
 - **With a key.** Your client sends your key on its own connection, and the server keeps none:
 
 ```json
